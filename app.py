@@ -10,11 +10,13 @@ over that period. The rotation map can also show this in σ: the relative return
 divided by the line's own typical move, so volatile and calm lines compare fairly.
 """
 
+import json
 from datetime import datetime
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import plotly.io as pio
 import streamlit as st
 import yfinance as yf
 
@@ -273,15 +275,20 @@ def quadrant(x: float, y: float) -> str:
 # --------------------------------------------------------------------------
 def rotation_figure(xs: pd.DataFrame, ys: pd.DataFrame, names: dict,
                     trend_lbl: str, mom_lbl: str, bench_name: str,
-                    trail_for: list, unit: str = "week",
-                    pct_x: pd.DataFrame = None, pct_y: pd.DataFrame = None) -> go.Figure:
+                    pinned: list, unit: str = "week",
+                    pct_x: pd.DataFrame = None, pct_y: pd.DataFrame = None):
     """Quadrant chart. xs / ys: rows = weekly points (oldest -> newest), cols = tickers.
 
-    Every line gets a dot for today. Only lines in `trail_for` get a trail.
-    If pct_x / pct_y are given, xs / ys are in σ and the hover also shows the % return.
+    Every line gets a dot for today and a trail. Trails for `pinned` lines show
+    from the start; the others stay hidden until you hover the line's dot
+    (the script in rrg_html does that). If pct_x / pct_y are given, xs / ys are
+    in σ and the hover also shows the % return.
+
+    Returns (figure, meta). meta tells the hover script which traces and arrow
+    belong to which line.
     """
     fig = go.Figure()
-    trail_for = [t for t in xs.columns if t in trail_for]
+    pinned = [t for t in xs.columns if t in pinned]
     sigma = pct_x is not None
     if sigma:
         val_x = "%{x:+.1f}σ (%{customdata[3]:+.1f}%)"
@@ -290,11 +297,11 @@ def rotation_figure(xs: pd.DataFrame, ys: pd.DataFrame, names: dict,
         pct_x, pct_y = xs, ys
         val_x, val_y = "%{x:+.1f}%", "%{y:+.1f}%"
 
-    # Fit the axes to today's dots plus the trails actually drawn
-    fit_x = pd.concat([xs.iloc[-1], xs[trail_for].stack()]) if trail_for else xs.iloc[-1]
-    fit_y = pd.concat([ys.iloc[-1], ys[trail_for].stack()]) if trail_for else ys.iloc[-1]
-    xr = float(np.nanmax(np.abs(fit_x.values))) * 1.25 if len(fit_x) else 1
-    yr = float(np.nanmax(np.abs(fit_y.values))) * 1.2 if len(fit_y) else 1
+    # Any trail can appear on hover, so fit the axes to all of them. That way
+    # the axes never jump and no trail runs off the chart.
+    fit_x, fit_y = xs.stack(), ys.stack()
+    xr = float(np.nanmax(np.abs(fit_x.values))) * 1.15 if len(fit_x) else 1
+    yr = float(np.nanmax(np.abs(fit_y.values))) * 1.12 if len(fit_y) else 1
     xr, yr = max(xr, 0.5), max(yr, 0.5)
 
     # Quadrant tints: leading = the "beating" hue, lagging = the "trailing" hue
@@ -311,19 +318,22 @@ def rotation_figure(xs: pd.DataFrame, ys: pd.DataFrame, names: dict,
     # Trails, oldest -> newest. The start is a hollow ring, the weekly dots grow
     # and darken towards today, and an arrow points into today's dot.
     n = len(xs)
-    if n > 1 and trail_for:
+    trail_traces, arrows = {}, {}
+    if n > 1:
         periods_ago = list(range(n - 1, 0, -1))  # excludes today (the big dot)
         sizes = np.linspace(4, 8, n - 1).tolist()
         alphas = np.linspace(0.35, 0.9, n - 1)
         colors = [f"rgba(57,135,229,{a:.2f})" for a in alphas]
-        for t in trail_for:
+        for t in xs.columns:
+            show = t in pinned
+            trail_traces[t] = [len(fig.data), len(fig.data) + 1, len(fig.data) + 2]
             fig.add_trace(go.Scatter(
-                x=xs[t].values, y=ys[t].values, mode="lines",
+                x=xs[t].values, y=ys[t].values, mode="lines", visible=show,
                 hoverinfo="skip", showlegend=False,
                 line=dict(color=TAIL, width=2),
             ))
             fig.add_trace(go.Scatter(
-                x=xs[t].values[:-1], y=ys[t].values[:-1], mode="markers",
+                x=xs[t].values[:-1], y=ys[t].values[:-1], mode="markers", visible=show,
                 showlegend=False,
                 marker=dict(size=sizes, color=colors),
                 customdata=[[names[t], w, unit + ("s" if w > 1 else ""), px_, py_]
@@ -334,26 +344,28 @@ def rotation_figure(xs: pd.DataFrame, ys: pd.DataFrame, names: dict,
             ))
             # Start of the trail
             fig.add_trace(go.Scatter(
-                x=[xs[t].values[0]], y=[ys[t].values[0]], mode="markers",
+                x=[xs[t].values[0]], y=[ys[t].values[0]], mode="markers", visible=show,
                 hoverinfo="skip", showlegend=False,
                 marker=dict(size=11, symbol="circle-open", color=TAIL_DARK, line=dict(width=2)),
             ))
             # Arrow from last week into today
+            arrows[t] = len(fig.layout.annotations)
             fig.add_annotation(
                 x=xs[t].values[-1], y=ys[t].values[-1],
                 ax=xs[t].values[-2], ay=ys[t].values[-2],
                 xref="x", yref="y", axref="x", ayref="y", text="",
                 showarrow=True, arrowhead=2, arrowsize=1.3, arrowwidth=2,
-                arrowcolor=TAIL_DARK, standoff=7,
+                arrowcolor=TAIL_DARK, standoff=7, visible=show,
             )
 
-    # Dots: today's position. Names are shown for trailed lines and for dots
+    # Dots: today's position. Names are shown for pinned lines and for dots
     # away from the crowded middle; the rest show their name on hover.
+    head = len(fig.data)
     hx, hy = xs.iloc[-1], ys.iloc[-1]
     labels = [names[t] for t in xs.columns]
     quads = [quadrant(a, b) for a, b in zip(hx, hy)]
     shown_text = [
-        names[t] if (t in trail_for or abs(a) > 0.3 * xr or abs(b) > 0.3 * yr) else ""
+        names[t] if (t in pinned or abs(a) > 0.3 * xr or abs(b) > 0.3 * yr) else ""
         for t, a, b in zip(xs.columns, hx, hy)
     ]
     positions = [("top" if b >= 0 else "bottom") + (" right" if a >= 0 else " left")
@@ -390,7 +402,107 @@ def rotation_figure(xs: pd.DataFrame, ys: pd.DataFrame, names: dict,
                    title=f"Momentum → return vs {bench_name}, last {mom_lbl}{in_units}", **axis),
         dragmode="zoom",
     )
-    return fig
+    meta = dict(head=head, tickers=list(xs.columns), names=labels, text=shown_text,
+                text_color=INK_2, pinned=pinned, trails=trail_traces, arrows=arrows)
+    return fig, meta
+
+
+# Runs in the browser after the chart is drawn. Hovering a line's dot (or a dot
+# on a pinned trail) shows that line's trail and fades everything else; moving
+# off it brings the normal view back. `__META__` is filled in by rrg_html.
+RRG_HOVER_JS = """
+var gd = document.getElementById('{plot_id}');
+var M = __META__;
+var FADE = 0.15, FADE_TEXT = 'rgba(82,81,78,0.22)';
+var trailIdx = [], owner = {};
+M.tickers.forEach(function (t) {
+  (M.trails[t] || []).forEach(function (i) { trailIdx.push(i); owner[i] = t; });
+});
+function isPinned(t) { return M.pinned.indexOf(t) >= 0; }
+
+// Draw the chart with line `t` in focus, or the normal view when t is null.
+function apply(t) {
+  var vis = [], op = [];
+  trailIdx.forEach(function (i) {
+    var o = owner[i];
+    vis.push(t === null ? isPinned(o) : (o === t || isPinned(o)));
+    op.push(t === null || o === t ? 1 : FADE);
+  });
+  var mop = [], txt = [], col = [];
+  M.tickers.forEach(function (tk, k) {
+    var on = t === null || tk === t;
+    mop.push(on ? 1 : FADE);
+    txt.push(tk === t ? M.names[k] : M.text[k]);
+    col.push(on ? M.text_color : FADE_TEXT);
+  });
+  var lay = {};
+  Object.keys(M.arrows).forEach(function (tk) {
+    var a = 'annotations[' + M.arrows[tk] + ']';
+    lay[a + '.visible'] = t === null ? isPinned(tk) : (tk === t || isPinned(tk));
+    lay[a + '.opacity'] = t === null || tk === t ? 1 : FADE;
+  });
+  var first = trailIdx.length
+    ? Plotly.restyle(gd, {visible: vis, opacity: op}, trailIdx)
+    : Promise.resolve();
+  return first.then(function () {
+    return Plotly.update(gd, {'marker.opacity': [mop], text: [txt], 'textfont.color': [col]},
+                         lay, [M.head]);
+  });
+}
+
+// One redraw at a time. `want` is the line the mouse is on now; when a redraw
+// finishes and the mouse has moved on, draw again.
+var want = null, shown = null, busy = false, lastPt = null, leaveTimer = null;
+function sync() {
+  if (busy || want === shown) return;
+  var t = want;
+  busy = true; shown = t;
+  apply(t).then(function () {
+    busy = false;
+    if (t !== null && t === want && lastPt) Plotly.Fx.hover(gd, [lastPt]);
+    sync();
+  });
+}
+gd.on('plotly_hover', function (ev) {
+  if (leaveTimer) { clearTimeout(leaveTimer); leaveTimer = null; }
+  var p = ev.points[0];
+  var t = p.curveNumber === M.head ? M.tickers[p.pointNumber] : owner[p.curveNumber];
+  if (!t) return;
+  lastPt = {curveNumber: p.curveNumber, pointNumber: p.pointNumber};
+  want = t;
+  sync();
+});
+gd.on('plotly_unhover', function () {
+  if (busy) return;
+  if (leaveTimer) clearTimeout(leaveTimer);
+  leaveTimer = setTimeout(function () { leaveTimer = null; want = null; sync(); }, 250);
+});
+"""
+
+RRG_CONFIG = {"displaylogo": False, "responsive": True,
+              "modeBarButtonsToRemove": ["lasso2d", "select2d"]}
+
+
+def rrg_html(fig: go.Figure, meta: dict, include_plotlyjs="cdn") -> str:
+    """Self-contained page with the rotation map and its hover script."""
+    page = pio.to_html(
+        fig, config=RRG_CONFIG, include_plotlyjs=include_plotlyjs, full_html=True,
+        div_id="rrg", default_width="100%", default_height=f"{fig.layout.height}px",
+        post_script=RRG_HOVER_JS.replace("__META__", json.dumps(meta)),
+    )
+    return page.replace(
+        "<head>", f"<head><style>html,body{{margin:0;background:{SURFACE}}}</style>", 1)
+
+
+def show_rrg(fig: go.Figure, meta: dict):
+    """Put the rotation map on the page (st.iframe on newer Streamlit)."""
+    page = rrg_html(fig, meta)
+    height = int(fig.layout.height) + 10
+    if hasattr(st, "iframe"):
+        st.iframe(page, height=height)
+    else:
+        import streamlit.components.v1 as components
+        components.html(page, height=height)
 
 
 def _blend(c1: str, c2: str, t: float) -> str:
@@ -516,20 +628,19 @@ def render_view(key: str, px_all: pd.DataFrame, tmt_level, tmt_members):
     with left:
         st.markdown("#### Rotation map")
         st.caption(
-            "Each dot is where a line sits today. Lines tend to rotate clockwise: "
-            "Improving → Leading → Weakening → Lagging. To see where a line came from, pick it "
-            "under \"Show trail for\": a trail runs back one small dot per week (or per month), "
-            "from a hollow ring to an arrow into today's dot. Hover any dot for its name, "
-            "or drag a box to zoom."
+            "Each dot is where a line sits today. **Hover a dot to see its trail**: where it "
+            "has been, one small dot per week (or per month), from a hollow ring to an arrow "
+            "into today's dot. Everything else fades while you hover. Lines tend to rotate "
+            "clockwise: Improving → Leading → Weakening → Lagging. Drag a box to zoom."
         )
         m1, m2 = st.columns([3, 2])
         with m1:
             trail_for = st.multiselect(
-                "Show trail for", options=complete,
+                "Always show trail for", options=complete,
                 default=[],
                 format_func=lambda t: names[t],
                 key=f"{key}_trails_{hash(tuple(complete))}",
-                placeholder="Pick lines to see their path",
+                placeholder="Optional: pin lines to keep their trail on",
             )
         with m2:
             scale = st.segmented_control(
@@ -545,14 +656,12 @@ def render_view(key: str, px_all: pd.DataFrame, tmt_level, tmt_members):
         else:
             unit = "week" if trail_unit == "Weeks" else "month"
             if sigma:
-                fig = rotation_figure(z_xs, z_ys, names, trend_lbl, mom_lbl, bench_name,
-                                      trail_for, unit=unit, pct_x=pct_xs, pct_y=pct_ys)
+                fig, meta = rotation_figure(z_xs, z_ys, names, trend_lbl, mom_lbl, bench_name,
+                                            trail_for, unit=unit, pct_x=pct_xs, pct_y=pct_ys)
             else:
-                fig = rotation_figure(pct_xs, pct_ys, names, trend_lbl, mom_lbl, bench_name,
-                                      trail_for, unit=unit)
-            st.plotly_chart(fig, theme=None, key=f"{key}_rrg",
-                            config={"displaylogo": False,
-                                    "modeBarButtonsToRemove": ["lasso2d", "select2d"]})
+                fig, meta = rotation_figure(pct_xs, pct_ys, names, trend_lbl, mom_lbl,
+                                            bench_name, trail_for, unit=unit)
+            show_rrg(fig, meta)
             if sigma:
                 st.caption(
                     "Axes in σ: return vs the benchmark divided by the line's own typical move "
@@ -707,8 +816,9 @@ ring, has one small dot per week (getting bigger and darker towards today), and 
 arrow into today's big dot. Switch **Trail in** to *Months* for one dot per month going back
 up to a year. Weekly trails show recent turns; monthly trails show the bigger cycle. Use
 monthly trails with the *Slow* rotation speed (6M trend, 3M momentum), so the zones are
-measured over the same longer time frame the trail covers. The map shows no trails until
-you pick lines under "Show trail for", to keep it uncluttered. Dots near the
+measured over the same longer time frame the trail covers. To keep the map uncluttered,
+a trail only shows while you hover its line's dot (on a phone: tap it), and everything else
+fades meanwhile. Use "Always show trail for" to keep some trails on. Dots near the
 centre are close to the benchmark, so their names only show on hover.
 
 **Vol-adjusted axes (σ).** The map shows σ by default. A raw 10% move means little for

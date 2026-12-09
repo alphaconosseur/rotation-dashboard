@@ -516,17 +516,17 @@ def render_view(key: str, px_all: pd.DataFrame, tmt_level, tmt_members):
     with left:
         st.markdown("#### Rotation map")
         st.caption(
-            "The big dot is where a line sits today. A trail runs back in time, one small "
-            "dot per week (or per month, if you switch \"Trail in\" to Months): the hollow ring is where it started and the arrow shows which way "
-            "it's heading. Lines tend to rotate clockwise: Improving → Leading → Weakening → "
-            "Lagging. By default, trails show for the lines that changed zone this week. Hover any dot for "
-            "its name and date, or drag a box to zoom."
+            "Each dot is where a line sits today. Lines tend to rotate clockwise: "
+            "Improving → Leading → Weakening → Lagging. To see where a line came from, pick it "
+            "under \"Show trail for\": a trail runs back one small dot per week (or per month), "
+            "from a hollow ring to an arrow into today's dot. Hover any dot for its name, "
+            "or drag a box to zoom."
         )
         m1, m2 = st.columns([3, 2])
         with m1:
             trail_for = st.multiselect(
                 "Show trail for", options=complete,
-                default=[t for t in movers if t in complete],
+                default=[],
                 format_func=lambda t: names[t],
                 key=f"{key}_trails_{hash(tuple(complete))}",
                 placeholder="Pick lines to see their path",
@@ -707,8 +707,8 @@ ring, has one small dot per week (getting bigger and darker towards today), and 
 arrow into today's big dot. Switch **Trail in** to *Months* for one dot per month going back
 up to a year. Weekly trails show recent turns; monthly trails show the bigger cycle. Use
 monthly trails with the *Slow* rotation speed (6M trend, 3M momentum), so the zones are
-measured over the same longer time frame the trail covers. By default, trails are shown
-for the lines that changed zone this week; use "Show trail for" to add others. Dots near the
+measured over the same longer time frame the trail covers. The map shows no trails until
+you pick lines under "Show trail for", to keep it uncluttered. Dots near the
 centre are close to the benchmark, so their names only show on hover.
 
 **Vol-adjusted axes (σ).** The map shows σ by default. A raw 10% move means little for

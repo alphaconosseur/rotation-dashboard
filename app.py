@@ -6,7 +6,8 @@ Daily closing prices from Yahoo Finance (via yfinance).
 - Countries are measured against the MSCI All Country World index (ACWI).
 
 Everything is relative: "+4.0" means the line beat its benchmark by about 4%
-over that period.
+over that period. The rotation map can also show this in σ: the relative return
+divided by the line's own typical move, so volatile and calm lines compare fairly.
 """
 
 from datetime import datetime
@@ -122,6 +123,10 @@ SPEED_HELP = {
 }
 LOOKBACK_LABEL = {5: "1W", 21: "1M", 63: "3M", 126: "6M"}
 
+# Vol-adjusted axes: each line's volatility vs its benchmark, from the past year
+VOL_WINDOW = 252
+SCALES = ["Vol-adjusted (σ)", "% return"]
+
 QUADRANTS = ["Leading", "Weakening", "Lagging", "Improving"]
 
 # --------------------------------------------------------------------------
@@ -225,6 +230,20 @@ def relative_returns(px: pd.DataFrame, bench: pd.Series, n: int) -> pd.DataFrame
     return (rs / rs.shift(n) - 1) * 100
 
 
+def relative_z(px: pd.DataFrame, bench: pd.Series, n: int,
+               vol_window: int = VOL_WINDOW) -> pd.DataFrame:
+    """n-day return vs the benchmark in units of the line's own typical n-day move (σ).
+
+    The typical move comes from the daily volatility of the line's ratio to the
+    benchmark over the past `vol_window` trading days, scaled to n days with √n.
+    Each date only uses data up to that date, so trails don't peek ahead.
+    The sign always matches relative_returns, so quadrants never change.
+    """
+    log_rs = np.log(px.div(bench, axis=0))
+    daily_vol = log_rs.diff().rolling(vol_window, min_periods=vol_window // 2).std()
+    return (log_rs - log_rs.shift(n)) / (daily_vol * np.sqrt(n))
+
+
 def absolute_returns(px: pd.DataFrame, n: int) -> pd.DataFrame:
     return (px / px.shift(n) - 1) * 100
 
@@ -254,13 +273,22 @@ def quadrant(x: float, y: float) -> str:
 # --------------------------------------------------------------------------
 def rotation_figure(xs: pd.DataFrame, ys: pd.DataFrame, names: dict,
                     trend_lbl: str, mom_lbl: str, bench_name: str,
-                    trail_for: list, unit: str = "week") -> go.Figure:
+                    trail_for: list, unit: str = "week",
+                    pct_x: pd.DataFrame = None, pct_y: pd.DataFrame = None) -> go.Figure:
     """Quadrant chart. xs / ys: rows = weekly points (oldest -> newest), cols = tickers.
 
     Every line gets a dot for today. Only lines in `trail_for` get a trail.
+    If pct_x / pct_y are given, xs / ys are in σ and the hover also shows the % return.
     """
     fig = go.Figure()
     trail_for = [t for t in xs.columns if t in trail_for]
+    sigma = pct_x is not None
+    if sigma:
+        val_x = "%{x:+.1f}σ (%{customdata[3]:+.1f}%)"
+        val_y = "%{y:+.1f}σ (%{customdata[4]:+.1f}%)"
+    else:
+        pct_x, pct_y = xs, ys
+        val_x, val_y = "%{x:+.1f}%", "%{y:+.1f}%"
 
     # Fit the axes to today's dots plus the trails actually drawn
     fit_x = pd.concat([xs.iloc[-1], xs[trail_for].stack()]) if trail_for else xs.iloc[-1]
@@ -298,9 +326,11 @@ def rotation_figure(xs: pd.DataFrame, ys: pd.DataFrame, names: dict,
                 x=xs[t].values[:-1], y=ys[t].values[:-1], mode="markers",
                 showlegend=False,
                 marker=dict(size=sizes, color=colors),
-                customdata=[[names[t], w, unit + ("s" if w > 1 else "")] for w in periods_ago],
+                customdata=[[names[t], w, unit + ("s" if w > 1 else ""), px_, py_]
+                            for w, px_, py_ in zip(periods_ago, pct_x[t].values[:-1],
+                                                   pct_y[t].values[:-1])],
                 hovertemplate=("<b>%{customdata[0]}</b>, %{customdata[1]} %{customdata[2]} ago"
-                               "<br>Trend: %{x:+.1f}%<br>Momentum: %{y:+.1f}%<extra></extra>"),
+                               f"<br>Trend: {val_x}<br>Momentum: {val_y}<extra></extra>"),
             ))
             # Start of the trail
             fig.add_trace(go.Scatter(
@@ -333,28 +363,31 @@ def rotation_figure(xs: pd.DataFrame, ys: pd.DataFrame, names: dict,
         text=shown_text, textposition=positions, cliponaxis=False,
         textfont=dict(size=11, color=INK_2, family=FONT),
         marker=dict(size=11, color=HEAD, line=dict(width=2, color=SURFACE)),
-        customdata=np.stack([labels, quads, list(xs.columns)], axis=-1),
+        customdata=[[lbl, q, t, float(pct_x[t].iloc[-1]), float(pct_y[t].iloc[-1])]
+                    for lbl, q, t in zip(labels, quads, xs.columns)],
         hovertemplate=(
             "<b>%{customdata[0]}</b> (%{customdata[2]})<br>"
-            f"Trend ({trend_lbl} vs {bench_name}): " + "%{x:+.1f}%<br>"
-            f"Momentum ({mom_lbl} vs {bench_name}): " + "%{y:+.1f}%<br>"
+            f"Trend ({trend_lbl} vs {bench_name}): {val_x}<br>"
+            f"Momentum ({mom_lbl} vs {bench_name}): {val_y}<br>"
             "%{customdata[1]}<extra></extra>"
         ),
     ))
 
     axis = dict(zeroline=True, zerolinecolor=AXIS, zerolinewidth=1,
                 gridcolor=GRID, gridwidth=1, showline=False, automargin=True,
-                tickfont=dict(color=MUTED, size=11), tickformat="+.0f", ticksuffix="%",
+                tickfont=dict(color=MUTED, size=11),
+                tickformat="+.1~f" if sigma else "+.0f", ticksuffix="σ" if sigma else "%",
                 title_font=dict(color=INK_2, size=12))
+    in_units = ", in σ" if sigma else ""
     fig.update_layout(
         height=620, margin=dict(l=70, r=20, t=10, b=60),
         plot_bgcolor=SURFACE, paper_bgcolor=SURFACE,
         font=dict(family=FONT, color=INK),
         hoverlabel=dict(bgcolor="white", bordercolor=AXIS, font=dict(color=INK, family=FONT)),
         xaxis=dict(range=[-xr, xr],
-                   title=f"Trend → return vs {bench_name}, last {trend_lbl}", **axis),
+                   title=f"Trend → return vs {bench_name}, last {trend_lbl}{in_units}", **axis),
         yaxis=dict(range=[-yr, yr],
-                   title=f"Momentum → return vs {bench_name}, last {mom_lbl}", **axis),
+                   title=f"Momentum → return vs {bench_name}, last {mom_lbl}{in_units}", **axis),
         dragmode="zoom",
     )
     return fig
@@ -459,14 +492,16 @@ def render_view(key: str, px_all: pd.DataFrame, tmt_level, tmt_members):
 
     rel_trend = relative_returns(px[shown], bench, n_trend)
     rel_mom = relative_returns(px[shown], bench, n_mom)
+    z_trend = relative_z(px[shown], bench, n_trend)
+    z_mom = relative_z(px[shown], bench, n_mom)
 
-    # Weekly sample points for tails, oldest -> newest
+    # Weekly sample points for tails, oldest -> newest. Keep only lines with
+    # complete data in both units, so switching units never drops a line.
     last = len(px) - 1
     pts = [last - step * k for k in range(trail_n, -1, -1) if last - step * k >= 0]
-    xs = rel_trend.iloc[pts].dropna(axis=1, how="any")
-    ys = rel_mom.iloc[pts][xs.columns]
-    ys = ys.dropna(axis=1, how="any")
-    xs = xs[ys.columns]
+    frames = [f.iloc[pts] for f in (rel_trend, rel_mom, z_trend, z_mom)]
+    complete = [t for t in shown if all(f[t].notna().all() for f in frames)]
+    pct_xs, pct_ys, z_xs, z_ys = (f[complete] for f in frames)
 
     x_now, y_now = rel_trend.iloc[-1], rel_mom.iloc[-1]
     x_prev, y_prev = rel_trend.iloc[-6], rel_mom.iloc[-6]
@@ -487,21 +522,44 @@ def render_view(key: str, px_all: pd.DataFrame, tmt_level, tmt_members):
             "Lagging. By default, trails show for the lines that changed zone this week. Hover any dot for "
             "its name and date, or drag a box to zoom."
         )
-        trail_for = st.multiselect(
-            "Show trail for", options=list(xs.columns),
-            default=[t for t in movers if t in xs.columns],
-            format_func=lambda t: names[t],
-            key=f"{key}_trails_{hash(tuple(xs.columns))}",
-            placeholder="Pick lines to see their path",
-        )
-        if xs.shape[1] == 0:
+        m1, m2 = st.columns([3, 2])
+        with m1:
+            trail_for = st.multiselect(
+                "Show trail for", options=complete,
+                default=[t for t in movers if t in complete],
+                format_func=lambda t: names[t],
+                key=f"{key}_trails_{hash(tuple(complete))}",
+                placeholder="Pick lines to see their path",
+            )
+        with m2:
+            scale = st.segmented_control(
+                "Axes", SCALES, default=SCALES[0], key=f"{key}_scale",
+                help="Vol-adjusted: each line's return vs the benchmark divided by its own "
+                     "typical move over the same window, so a volatile theme and a calm sector "
+                     "are on the same footing. ±1σ is a normal move for that line, ±2σ a big one. "
+                     "% return: the raw numbers. The zones are the same either way.")
+            scale = scale or SCALES[0]
+        sigma = scale == SCALES[0]
+        if not complete:
             st.info("Not enough history for the chosen speed.")
         else:
-            fig = rotation_figure(xs, ys, names, trend_lbl, mom_lbl, bench_name, trail_for,
-                                  unit="week" if trail_unit == "Weeks" else "month")
+            unit = "week" if trail_unit == "Weeks" else "month"
+            if sigma:
+                fig = rotation_figure(z_xs, z_ys, names, trend_lbl, mom_lbl, bench_name,
+                                      trail_for, unit=unit, pct_x=pct_xs, pct_y=pct_ys)
+            else:
+                fig = rotation_figure(pct_xs, pct_ys, names, trend_lbl, mom_lbl, bench_name,
+                                      trail_for, unit=unit)
             st.plotly_chart(fig, theme=None, key=f"{key}_rrg",
                             config={"displaylogo": False,
                                     "modeBarButtonsToRemove": ["lasso2d", "select2d"]})
+            if sigma:
+                st.caption(
+                    "Axes in σ: return vs the benchmark divided by the line's own typical move "
+                    f"over that window, based on its daily volatility vs {bench_name} over the "
+                    "past year. Distance from the centre now means the same for a volatile "
+                    "theme as for a calm sector. Hover a dot to see the % return too."
+                )
 
     with right:
         st.markdown("#### What changed this week")
@@ -518,9 +576,12 @@ def render_view(key: str, px_all: pd.DataFrame, tmt_level, tmt_members):
             st.markdown(f"<span style='color:{MUTED}'>No quadrant changes in the past week.</span>",
                         unsafe_allow_html=True)
 
-        st.markdown(f"**Momentum ranking ({mom_lbl}), 1-week change**")
-        r_now = y_now[shown].rank(ascending=False)
-        r_prev = y_prev[shown].rank(ascending=False)
+        st.markdown(f"**Momentum ranking ({mom_lbl}{', in σ' if sigma else ''}), "
+                    "1-week change**")
+        rank_now, rank_prev = ((z_mom.iloc[-1], z_mom.iloc[-6]) if sigma
+                               else (y_now, y_prev))
+        r_now = rank_now[shown].rank(ascending=False)
+        r_prev = rank_prev[shown].rank(ascending=False)
         delta = (r_prev - r_now).dropna()
         if len(delta):
             up = delta[delta > 0].sort_values(ascending=False).head(3)
@@ -649,6 +710,15 @@ monthly trails with the *Slow* rotation speed (6M trend, 3M momentum), so the zo
 measured over the same longer time frame the trail covers. By default, trails are shown
 for the lines that changed zone this week; use "Show trail for" to add others. Dots near the
 centre are close to the benchmark, so their names only show on hover.
+
+**Vol-adjusted axes (σ).** The map shows σ by default. A raw 10% move means little for
+bitcoin miners and a lot for consumer staples. So each line's return vs the benchmark is
+divided by its own typical move over the same window: its daily volatility vs the
+benchmark over the past year, scaled up to the window length. +1σ is a normal-sized
+outperformance for that line; +2σ is a big one. This makes distance from the centre
+comparable across lines. It never changes which zone a line is in, because a line beating
+the benchmark is positive in both units. Switch **Axes** to *% return* for the raw
+numbers; the hover always shows both. The momentum ranking follows the same choice.
 
 **Rotation speed.** *Standard* uses 3 months for trend and 1 month for momentum.
 *Fast* (1M / 1W) reacts quicker but is noisier. *Slow* (6M / 3M) shows the big shifts.

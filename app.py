@@ -177,6 +177,25 @@ def load_prices(tickers: tuple) -> pd.DataFrame:
     return close
 
 
+@st.cache_data(ttl=24 * 3600, show_spinner="Fetching holdings…")
+def load_holdings(ticker: str) -> pd.DataFrame:
+    """A fund's largest holdings as Yahoo Finance reports them (at most ten).
+
+    Columns: Company, Ticker, Weight, % (of the fund). Raises if Yahoo fails,
+    so a failure isn't cached and the next try asks again.
+    """
+    h = yf.Ticker(ticker).funds_data.top_holdings
+    if h is None or h.empty:
+        return pd.DataFrame(columns=["Company", "Ticker", "Weight, %"])
+    out = pd.DataFrame({
+        "Company": h["Name"].astype(str).values,
+        "Ticker": h.index.astype(str).values,
+        "Weight, %": (h["Holding Percent"].astype(float) * 100).round(1).values,
+    }).sort_values("Weight, %", ascending=False, ignore_index=True)
+    out.index = range(1, len(out) + 1)
+    return out
+
+
 def build_tmt_momentum(px: pd.DataFrame, top_n: int = TMT_TOP_N):
     """Equal-weight basket of the top-N momentum names in TMT_UNIVERSE.
 
@@ -740,8 +759,24 @@ def render_view(key: str, px_all: pd.DataFrame, tmt_level, tmt_members):
           "the same size move. Click a column header to sort."
     )
 
-    if key == "themes" and tmt_members is not None:
-        with st.expander("What's in the TMT momentum basket"):
+    if key == "themes":
+        render_holdings(key, available, names, tmt_members)
+
+    if missing:
+        st.caption("No usable data for: " + ", ".join(missing))
+
+
+def render_holdings(key: str, lines: list, names: dict, tmt_members):
+    """'What's inside' box: pick a line, see the companies it holds."""
+    with st.expander("What's inside each line"):
+        pick = st.selectbox(
+            "Line", lines, key=f"{key}_holdings",
+            format_func=lambda t: names[t] if t == TMT_KEY else f"{names[t]} ({t})",
+        )
+        if pick == TMT_KEY:
+            if tmt_members is None:
+                st.info("The TMT basket needs a year of prices first.")
+                return
             st.markdown(
                 f"My own basket, not a bank's: the {TMT_TOP_N} US tech, media and telecom stocks "
                 "with the strongest 12-month return (skipping the latest month), equal-weighted, "
@@ -752,9 +787,27 @@ def render_view(key: str, px_all: pd.DataFrame, tmt_level, tmt_members):
                 tmt_members.mul(100).round(1).rename("12-1M return, %").to_frame(),
                 height=38 + 35 * len(tmt_members),
             )
+            return
 
-    if missing:
-        st.caption("No usable data for: " + ", ".join(missing))
+        try:
+            h = load_holdings(pick)
+        except Exception:
+            h = None
+        if h is None or h.empty:
+            st.info("Yahoo Finance didn't return holdings for this fund right now. "
+                    "Try again in a few minutes.")
+            return
+        st.dataframe(
+            h, height=38 + 35 * len(h), key=f"{key}_holdings_{pick}",
+            column_config={"Weight, %": st.column_config.ProgressColumn(
+                "Weight, %", format="%.1f%%", min_value=0.0,
+                max_value=float(h["Weight, %"].max()))},
+        )
+        st.caption(
+            f"The {len(h)} largest holdings make up {h['Weight, %'].sum():.0f}% of {pick}. "
+            "Yahoo Finance only publishes the top ten, with weights as the fund last reported "
+            "them. Refreshed daily."
+        )
 
 
 # --------------------------------------------------------------------------
@@ -839,10 +892,13 @@ days, and the biggest moves up and down the momentum ranking. This is the actual
 **Heatmap.** Returns over 1 week, 1 month, 3 months, 6 months and year to date. Switch
 between "vs benchmark" and "Absolute".
 
+**What's inside each line.** Under the themes heatmap, pick any line to see the companies
+it holds: the fund's ten largest positions and their weights, as Yahoo Finance reports them.
+
 **TMT momentum.** There's no public ETF for this, so the dashboard builds its own basket:
 the 15 US tech, media and telecom stocks with the strongest 12-month return (skipping
-the latest month), equal-weighted and re-picked monthly. See the expander under the
-themes heatmap for what it holds now.
+the latest month), equal-weighted and re-picked monthly. Pick it under "What's inside
+each line" to see what it holds now.
 """
         )
 
